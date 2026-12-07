@@ -1,378 +1,172 @@
-"""
-"Latest Tenders" widget scraper — fully automated, no CAPTCHA.
----------------------------------------------------------------
-
-Many Indian/SAR government portals show a "Latest Tenders — updates every 15 min"
-widget on their home page. This widget is a public marketing feed with NO CAPTCHA
-on it — only the full search is gated. We scrape the widget directly.
-
-What you get per tender:
-  - Tender Title
-  - Reference No (Tender ID)
-  - Closing Date (Bid Submission Date)
-  - Bid Opening Date
-  - State / Portal source
-
-What you WON'T get from the widget:
-  - Full description
-  - Organisation details beyond the portal
-  - Pre-bid meeting dates
-  - Document links (those usually need CAPTCHA)
-
-That's fine — this gives you a running list of ACTIVE tenders you can scan
-for transport+consultancy keywords in the title, then look up manually for
-anything worth bidding.
-
-GitHub Actions compatible: no Playwright, no browser, just httpx + BeautifulSoup.
-Add this to .github/workflows/scrape.yml with a cron schedule.
-
-Install:
-    pip install httpx beautifulsoup4 pandas lxml
-"""
-
-from __future__ import annotations
-
-import asyncio
-import re
+"""Public tender listing tracker; no login or CAPTCHA bypass."""
+import os, re, json, hashlib, smtplib, ssl
 from datetime import datetime, date
+from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Optional
-
+from urllib.parse import urljoin, urlparse
+from email.message import EmailMessage
 import httpx
-import pandas as pd
 from bs4 import BeautifulSoup
+from dateutil.parser import parse
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+from playwright.sync_api import sync_playwright
 
-# ---------------------------------------------------------------------------
-# CONFIG
-# ---------------------------------------------------------------------------
-
-OUTPUT_DIR = Path(r"G:\Transport tender Tracker Claude\Transport Tender Extractor Output")
-# OUTPUT_DIR = Path("./scraper_output")   # on Linux/GitHub Actions
-
-HTTP_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-IN,en;q=0.9",
-}
-
-TODAY = datetime.now().strftime("%Y-%m-%d")
-
-OUTPUT_COLUMNS = [
-    "Date Found", "State", "Organisation", "Tender ID", "Tender Title",
-    "Tender Category", "Pre-bid Meeting Date", "Bid Submission Date",
-    "Portal Link", "Matched Keywords", "Source",
-]
-
-# Transport + consultancy filter (shortened — adjust via TRANSPORT_TERMS below)
-TRANSPORT_TERMS = [
-    "transport", "transportation", "highway", "expressway", "road",
-    "railway", "rail", "metro", "mrt", "brt", "bus",
-    "port", "airport", "aviation", "maritime", "waterway",
-    "logistics", "multimodal", "freight", "corridor", "bridge",
-    "urban mobility", "public transport", "transit", "traffic",
-    "mobility", "gati shakti", "bharatmala", "sagarmala",
-    # Also include infrastructure-adjacent terms that could be transport
-    "infrastructure",
-]
-
-CONSULTANCY_TERMS = [
-    "transaction advisor", "transaction advisory", "consultan", "advisor",
-    "advisory", "feasibility", "pre-feasibility", "dpr",
-    "detailed project report", "capacity building", "capacity strengthening",
-    "institutional", "technical assistance", "ppp", "public-private",
-    "bot", "dbfot", "hybrid annuity", "concession",
-    "business model", "business case", "business plan", "business strategy",
-    "revenue model", "policy", "regulatory", "demand study",
-    "financial model", "study", "assessment", "preparation", "survey",
-    "design",  # Design consultancy is common in infra tenders
-]
-
-
-def is_relevant(text: str) -> tuple[bool, list[str]]:
-    """Return (True, matched keywords) if text has transport + consultancy."""
-    t = (text or "").lower()
-    th = [k for k in TRANSPORT_TERMS if k in t]
-    ch = [k for k in CONSULTANCY_TERMS if k in t]
-    if th and ch:
-        return True, list(dict.fromkeys(th[:3] + ch[:3]))
-    return False, []
-
-
-def is_still_open(deadline: str) -> bool:
-    """Parse a date string, True if today-or-later or unparseable."""
-    if not deadline:
-        return True
-    # Try common formats
-    deadline_clean = re.sub(r"\s+", " ", deadline).strip()
-    for fmt in ("%d-%b-%Y %I:%M %p", "%d-%b-%Y", "%Y-%m-%d",
-                "%d/%m/%Y", "%d-%B-%Y", "%d %b %Y", "%d %B %Y"):
-        try:
-            d = datetime.strptime(deadline_clean[:25], fmt).date()
-            return d >= date.today()
-        except (ValueError, TypeError):
-            continue
-    return True
-
-
-# ---------------------------------------------------------------------------
-# PORTALS — each has a "Latest Tenders" widget on the public home page.
-# No CAPTCHA on this specific view.
-# ---------------------------------------------------------------------------
-
+OUT = Path('output'); OUT.mkdir(exist_ok=True)
+TODAY = datetime.now(ZoneInfo('Asia/Kolkata')).date()
 PORTALS = [
-    # Format: (State/Portal, home_url, notes)
-    # Indian municipal/state portals with public "Latest Tenders" widgets:
-    ("Nashik Municipal Corp", "https://nmc.gov.in/", "ULB that uses this widget"),
-    ("Pune Municipal Corp", "https://www.pmc.gov.in/", "ULB"),
-    ("Mumbai Municipal (BMC)", "https://portal.mcgm.gov.in/", "ULB"),
-    ("Chennai Corporation", "https://chennaicorporation.gov.in/", "ULB"),
-    # NHAI publishes a public active-tenders feed:
-    ("NHAI", "https://nhai.gov.in/#/tenderDetails", "National Highways Authority"),
-    # IRCTC & Indian Railways tender portal has public listings:
-    ("Indian Railways IREPS", "https://www.ireps.gov.in/", "no CAPTCHA on homepage"),
-    # Metros:
-    ("DMRC", "https://www.delhimetrorail.com/tenders", "Delhi Metro"),
-    ("CMRL", "https://chennaimetrorail.org/tenders/", "Chennai Metro"),
-    ("BMRCL", "https://english.bmrc.co.in/Tenders", "Bangalore Metro"),
-    ("MMRC", "https://www.mmrcl.com/en/tenders", "Mumbai Metro"),
-    # Ports:
-    ("Chennai Port", "https://www.chennaiport.gov.in/tenders", "Major port"),
-    ("JNPT", "https://www.jnport.gov.in/tenders", "Jawaharlal Nehru Port"),
-    # Add more as you discover them — any portal with a visible
-    # "Latest Tenders" widget on its public home page can be added here.
+ ('Nashik Municipal Corp','https://nmc.gov.in/home/quotation',False),
+ ('Pune Municipal Corp','https://www.pmc.gov.in/',False),
+ ('Mumbai Municipal (BMC)','https://portal.mcgm.gov.in/irj/portal/anonymous/qletenders_new',False),
+ ('Chennai Corporation','https://chennaicorporation.gov.in/',False),
+ ('NHAI','https://nhai.gov.in/#/tenderDetails',True),
+ ('Indian Railways IREPS','https://www.ireps.gov.in/',True),
+ ('DMRC','https://www.delhimetrorail.com/tenders',True),
+ ('CMRL','https://chennaimetrorail.org/tender/',True),
+ ('BMRCL','https://english.bmrc.co.in/Tenders',True),
+ ('MMRC','https://www.mmrcl.com/en/tenders',True),
+ ('Chennai Port','https://www.chennaiport.gov.in/tenders',True),
+ ('JNPT','https://www.jnport.gov.in/tenders',True),
+ ('CPPP','https://eprocure.gov.in/eprocure/app',False),
+ ('Maharashtra eProcurement','https://mahatenders.gov.in/nicgep/app',False),
+ ('Tamil Nadu eProcurement','https://tntenders.gov.in/nicgep/app',False),
 ]
+TRANSPORT = r'transport(?:ation)?|highways?|expressways?|roads?|railways?|rail|metro|mrt|brt|bus(?:es)?|ports?|airports?|aviation|maritime|waterways?|logistics|multimodal|freight|corridors?|bridges?|mobility|transit|traffic|gati shakti|bharatmala|sagarmala|infrastructure|flyovers?|underpasses?|subways?|pedestrian|parking'
+CONSULT = r'consult(?:ant[s]?|ancy|ing)|advis(?:or[s]?|er[s]?|ory)|feasibility|dpr|detailed project report|capacity building|capacity strengthening|institutional|technical assistance|ppp|public.private|bot|dbfot|hybrid annuity|concession|business model|business case|business plan|business strategy|revenue model|policy|regulatory|demand study|financial model|stud(?:y|ies)|assessment|preparation|survey|design|supervision|audit|project management|independent engineer|authority engineer|transaction advisory'
+DATE = re.compile(r'\b(?:\d{1,2}[-/. ](?:[A-Za-z]{3,9}|\d{1,2})[-/. ]\d{4}|\d{4}-\d{2}-\d{2})\b')
+CLOSE = r'closing|submission|last date|due date|bid end|end date'
+TITLE = r'tender (?:title|name|description|subject)|work (?:name|description)|name of work|description|particulars|subject|^title$|^work$'
+REF = r'tender (?:id|no|number|reference)|reference (?:no|number)|bid (?:id|no)|nit no|^reference$'
+FIELDS = ['Key','Portal','Organisation','Tender ID','Tender Title','Bid Submission Date','Bid Opening Date','Pre-bid Meeting Date','Portal Link','Listing URL','Matched Keywords','Decision','First Seen','Last Seen','New Today','Raw Text']
 
+def clean(s): return ' '.join(s.split())
+def dt(s):
+    m=DATE.search(s or '')
+    if not m: return ''
+    try: return parse(m.group(),dayfirst=not bool(re.match(r'\d{4}-',m.group()))).date().isoformat()
+    except ValueError: return ''
+def matches(pattern,s): return sorted(set(m.group().lower() for m in re.finditer(r'\b(?:'+pattern+r')\b',s,re.I)))
+def link(el,base):
+    if el is None: return ''
+    for a in el.select('a[href]') if el.name!='a' else [el]:
+        h=a.get('href','').strip()
+        if h and not h.startswith(('#','javascript:','mailto:')):
+            u=urljoin(base,h)
+            if urlparse(u).scheme in ('https','http'): return u
+    return ''
+def classify(title,deadline,sector):
+    t=matches(TRANSPORT,title); c=matches(CONSULT,title)
+    if not c or not (t or sector): decision='Not relevant'
+    elif deadline and deadline<TODAY.isoformat(): decision='Expired'
+    elif not deadline: decision='Review deadline'
+    else: decision='Active'
+    return decision, ', '.join(t+c+(['Transport agency'] if sector and not t else []))
+def extract(html,portal,base,sector):
+    soup=BeautifulSoup(html,'html.parser'); rows={}
+    def add(title,ref='',deadline='',opening='',prebid='',href='',raw='',org=''):
+        title=clean(title)
+        if len(title)<15 or re.fullmatch(r'(?:download|view|click here|tender notice|notice inviting tender)[\s\d.]*',title,re.I): return
+        if not ref:
+            m=re.search(r'\b20\d{2}_[A-Za-z0-9]+_\d+_\d+\b',raw or title); ref=m.group() if m else ''
+        key=hashlib.sha256((portal+'|'+(ref or title.lower())).encode()).hexdigest()[:24]
+        decision,kw=classify(title,deadline,sector)
+        row=dict(zip(FIELDS,[key,portal,org or portal,ref,title,deadline,opening,prebid,href,base,kw,decision,str(TODAY),str(TODAY),'Yes',raw]))
+        old=rows.get(key)
+        if not old or (not old['Bid Submission Date'] and deadline): rows[key]=row
+    for table in soup.select('table'):
+        headers=[]
+        for tr in table.select('tr'):
+            cells=tr.find_all(['td','th'],recursive=False); vals=[clean(c.get_text(' ',strip=True)) for c in cells]
+            if len(vals)<2: continue
+            if any(re.search(TITLE,v,re.I) for v in vals) and (tr.find('th') or any(re.search(CLOSE+'|'+REF,v,re.I) for v in vals)) and all(len(v)<100 for v in vals): headers=vals; continue
+            if not headers: continue
+            def idx(pattern): return next((i for i,h in enumerate(headers) if re.search(pattern,h,re.I) and i<len(vals)),None)
+            def field(pattern):
+                i=idx(pattern); return vals[i] if i is not None else ''
+            i=idx(TITLE)
+            if i is None: continue
+            add(vals[i],field(REF),dt(field(CLOSE)),dt(field(r'bid opening|opening date')),dt(field(r'pre.bid')),link(cells[i],base) or link(tr,base),' | '.join(vals),field(r'organisation|organization|department'))
+    # Text-heavy public notices, including linked PDF titles. No deadline inference from unlabeled dates.
+    for a in soup.select('a[href]'):
+        if a.find_parent('table') or a.find_parent(['nav','footer','header']): continue
+        title=clean(a.get_text(' ',strip=True)); href=link(a,base)
+        if len(title)<25 or not href: continue
+        if not (re.search(r'\b(tender|rfp|eoi|rfq|nit|quotation|bid|consultancy|consultant)\b',title,re.I) or (href.lower().split('?')[0].endswith('.pdf') and matches(CONSULT,title))): continue
+        add(title,href=href,raw=title)
+    return list(rows.values())
 
-# ---------------------------------------------------------------------------
-# Generic widget parser
-# ---------------------------------------------------------------------------
-# The "Latest Tenders" widget on these portals typically has one of these patterns:
-#
-# Pattern A: An HTML table under a div/section labelled "Latest Tenders"
-#            with columns Tender Title | Reference No | Closing Date | Opening Date
-# Pattern B: An unordered list of <li> items, each with title + dates inline
-# Pattern C: A "ticker" / marquee with each tender as a <li> or <div>
-#
-# We try all three.
-# ---------------------------------------------------------------------------
+def fetch(client,browser,portal,url,sector):
+    notes=[]; candidates=[]; final=url; status='No candidates — review parser or URL'
+    for mode in ('HTTP','Browser'):
+        try:
+            if mode=='HTTP':
+                r=client.get(url); r.raise_for_status(); html=r.text; final=str(r.url)
+            else:
+                page=browser.new_page()
+                try:
+                    response=page.goto(url,wait_until='domcontentloaded',timeout=35000)
+                    if response and response.status>=400: raise RuntimeError(f'HTTP {response.status}')
+                    page.wait_for_timeout(2500); html=page.content(); final=page.url
+                finally: page.close()
+            soup=BeautifulSoup(html,'html.parser')
+            text=clean(soup.get_text(' ',strip=True)).lower()
+            if any(x in text for x in ['access denied','verify you are human','checking your browser','service temporarily unavailable']):
+                status='Restricted or unavailable'; notes.append(mode+': access restriction'); break
+            candidates=extract(html,portal,final,sector)
+            # Keep sanitized diagnostic metadata, not raw HTML/session tokens.
+            notes.append(f'{mode}: {len(candidates)} candidates; {len(soup.select("table"))} tables')
+            if candidates: status='Extracted — coverage not verified'; break
+            if 'captcha' in text: status='CAPTCHA present — manual review'; break
+            if mode=='HTTP' and not urlparse(final).fragment:
+                # Discover one explicit public tender listing from a homepage.
+                for a in soup.select('a[href]'):
+                    label=clean(a.get_text(' ',strip=True)).lower(); u=link(a,final)
+                    if label in ('tenders','latest tenders','current tenders','active tenders','tender notices','e-tenders') and u and u!=final and urlparse(u).netloc==urlparse(final).netloc:
+                        url=u; notes.append('Discovered listing: '+u); break
+        except Exception as e:
+            notes.append(mode+': '+str(e)[:250]); status='Fetch or parser error'
+    return candidates, {'Portal':portal,'Status':status,'Candidates':len(candidates),'Active':sum(r['Decision']=='Active' for r in candidates),'Review deadline':sum(r['Decision']=='Review deadline' for r in candidates),'Listing URL':final,'Details':'; '.join(notes)}
 
-DATE_PATTERN = re.compile(
-    r"\d{1,2}[-/\s][A-Za-z]{3,9}[-/\s]\d{4}(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?)?"
-    r"|\d{4}-\d{2}-\d{2}"
-    r"|\d{1,2}/\d{1,2}/\d{4}",
-    re.IGNORECASE,
-)
-
-
-def extract_from_widget(html: str, portal: str, base_url: str) -> list[dict]:
-    """Extract tenders from a 'Latest Tenders' widget on an HTML page."""
-    soup = BeautifulSoup(html, "lxml")
-    results: list[dict] = []
-    seen_titles: set[str] = set()
-
-    # Pattern A: Find any table whose header or caption mentions "Tender"
-    tables = soup.find_all("table")
-    for table in tables:
-        header_text = ""
-        thead = table.find("thead")
-        if thead:
-            header_text = thead.get_text(" ", strip=True).lower()
-        else:
-            first_row = table.find("tr")
-            if first_row:
-                header_text = first_row.get_text(" ", strip=True).lower()
-
-        if "tender" not in header_text and "reference" not in header_text:
-            continue
-
-        rows = table.find_all("tr")[1:]  # skip header
+def report(sheets):
+    wb=Workbook(); wb.remove(wb.active)
+    for name,fields,rows in sheets:
+        ws=wb.create_sheet(name); ws.append(fields)
         for row in rows:
-            cells = row.find_all(["td", "th"])
-            if len(cells) < 2:
-                continue
-            cell_texts = [c.get_text(" ", strip=True) for c in cells]
-            full = " | ".join(cell_texts)
+            ws.append([row.get(f,'') for f in fields])
+            for cell in ws[ws.max_row]:
+                if isinstance(cell.value,str): cell.data_type='s' # prevent formula injection
+        for c in ws[1]: c.font=Font(bold=True,color='FFFFFF'); c.fill=PatternFill('solid',fgColor='17365D')
+        ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
+        for i,f in enumerate(fields,1): ws.column_dimensions[get_column_letter(i)].width=65 if f in ('Tender Title','Raw Text','Details') else 34 if 'URL' in f or 'Link' in f else 22
+        for row in ws.iter_rows(min_row=2):
+            for c in row: c.alignment=Alignment(vertical='top',wrap_text=True)
+    wb.save(OUT/'tender_report.xlsx')
 
-            # Find a date in the row
-            dates = DATE_PATTERN.findall(full)
-            if not dates:
-                continue
+def main():
+    history_file=OUT/'history.json'; history=json.loads(history_file.read_text()) if history_file.exists() else {}
+    all_rows=[]; statuses=[]
+    with httpx.Client(follow_redirects=True,timeout=25,headers={'User-Agent':'TenderTracker/1.0 (public listings)'}) as client, sync_playwright() as p:
+        browser=p.chromium.launch(headless=True)
+        for portal,url,sector in PORTALS:
+            rows,status=fetch(client,browser,portal,url,sector); statuses.append(status); print(status,flush=True)
+            for row in rows:
+                old=history.get(row['Key']); row['First Seen']=old['First Seen'] if old else str(TODAY); row['New Today']='Yes' if row['First Seen']==str(TODAY) else 'No'; history[row['Key']]=row
+            all_rows.extend(rows)
+        browser.close()
+    history_file.write_text(json.dumps(history,ensure_ascii=False,indent=2),encoding='utf-8')
+    fields=[f for f in FIELDS if f!='Key']; active=[r for r in all_rows if r['Decision']=='Active']; review=[r for r in all_rows if r['Decision']=='Review deadline']
+    report([('Active Tenders',fields,active),('All Tenders',fields,all_rows),('Portal Status',list(statuses[0]),statuses),('Review Deadline',fields,review),('New Tenders',fields,[r for r in active+review if r['New Today']=='Yes']),('History',fields,list(history.values()))])
+    print(f'Active: {len(active)}; needs deadline verification: {len(review)}; all: {len(all_rows)}')
 
-            # Title = first cell with meaningful text; link = first <a>
-            title = ""
-            link = ""
-            for c in cells:
-                a = c.find("a")
-                if a and a.get_text(strip=True):
-                    title = re.sub(r"\s+", " ", a.get_text(strip=True))
-                    link = a.get("href", "")
-                    break
-            if not title:
-                # Fall back to longest cell text
-                title = max(cell_texts, key=len)
-            # Clean "1.", "2." numbering prefixes
-            title = re.sub(r"^\s*\d+\.\s*", "", title).strip()
-            if not title or len(title) < 8 or title in seen_titles:
-                continue
-            seen_titles.add(title)
+def send_email():
+    sender=os.environ.get('SMTP_USER'); password=os.environ.get('SMTP_PASSWORD'); recipient=os.environ.get('REPORT_TO')
+    if not all((sender,password,recipient)): print('Email not configured; skipped'); return
+    msg=EmailMessage(); msg['From']=sender; msg['To']=recipient; msg['Subject']=f'Transport tender report — {TODAY}'; msg.set_content('Daily tender report attached. Check Portal Status and Review Deadline for coverage limitations.')
+    msg.add_attachment((OUT/'tender_report.xlsx').read_bytes(),maintype='application',subtype='vnd.openxmlformats-officedocument.spreadsheetml.sheet',filename=f'tender_report_{TODAY}.xlsx')
+    with smtplib.SMTP_SSL('smtp.gmail.com',465,context=ssl.create_default_context(),timeout=30) as smtp: smtp.login(sender,password); smtp.send_message(msg)
 
-            # Reference No = cell that looks like an ID, not a date, not the title
-            ref = ""
-            for ct in cell_texts:
-                if ct == title or DATE_PATTERN.search(ct):
-                    continue
-                if re.search(r"\d", ct) and len(ct) < 60:
-                    ref = ct
-                    break
-            if not ref:
-                ref = f"{portal[:4].upper()}-{title[:15].replace(' ', '')}"
-
-            # Dates — first is usually closing, second is opening
-            closing_date = dates[0] if dates else ""
-            opening_date = dates[1] if len(dates) > 1 else ""
-
-            if not is_still_open(closing_date):
-                continue
-
-            # Absolute link
-            if link.startswith("http"):
-                abs_link = link
-            elif link.startswith("/"):
-                m = re.match(r"(https?://[^/]+)", base_url)
-                abs_link = (m.group(1) if m else base_url.rstrip("/")) + link
-            elif link:
-                abs_link = base_url.rstrip("/") + "/" + link
-            else:
-                abs_link = base_url
-
-            # Relevance filter
-            relevant, matched = is_relevant(title)
-            if not relevant:
-                continue
-
-            results.append({
-                "Date Found": TODAY,
-                "State": portal,
-                "Organisation": portal,
-                "Tender ID": ref,
-                "Tender Title": title,
-                "Tender Category": "Tender",
-                "Pre-bid Meeting Date": "Refer tender document",
-                "Bid Submission Date": closing_date,
-                "Portal Link": abs_link,
-                "Matched Keywords": ", ".join(matched),
-                "Source": f"{portal} (widget)",
-            })
-
-    # Pattern B / C: list items under a "Latest Tenders" header
-    headers = soup.find_all(
-        ["h1", "h2", "h3", "h4", "div"],
-        string=re.compile(r"latest\s+tenders?", re.IGNORECASE),
-    )
-    for header in headers:
-        container = header.find_next(["ul", "ol", "div"])
-        if not container:
-            continue
-        items = container.find_all("li") or container.find_all("a", href=True)
-        for item in items:
-            text = re.sub(r"\s+", " ", item.get_text(" ", strip=True))
-            if not text or len(text) < 10:
-                continue
-
-            dates = DATE_PATTERN.findall(text)
-            # Title = text with dates stripped
-            title = text
-            for d in dates:
-                title = title.replace(d, "")
-            title = re.sub(r"^\s*\d+\.\s*", "", title).strip(" ,|:")
-            title = re.sub(r"\s+", " ", title)
-            if not title or len(title) < 8 or title in seen_titles:
-                continue
-            seen_titles.add(title)
-
-            link_el = item if item.name == "a" else item.find("a")
-            link = link_el.get("href", "") if link_el else ""
-            if link.startswith("http"):
-                abs_link = link
-            elif link.startswith("/"):
-                m = re.match(r"(https?://[^/]+)", base_url)
-                abs_link = (m.group(1) if m else base_url.rstrip("/")) + link
-            else:
-                abs_link = base_url
-
-            closing_date = dates[0] if dates else ""
-            if closing_date and not is_still_open(closing_date):
-                continue
-
-            relevant, matched = is_relevant(title)
-            if not relevant:
-                continue
-
-            results.append({
-                "Date Found": TODAY,
-                "State": portal,
-                "Organisation": portal,
-                "Tender ID": f"{portal[:4].upper()}-{title[:15].replace(' ', '')}",
-                "Tender Title": title,
-                "Tender Category": "Tender",
-                "Pre-bid Meeting Date": "Refer tender document",
-                "Bid Submission Date": closing_date,
-                "Portal Link": abs_link,
-                "Matched Keywords": ", ".join(matched),
-                "Source": f"{portal} (widget-list)",
-            })
-
-    return results
-
-
-async def scrape_portal(client: httpx.AsyncClient, portal: str, url: str) -> list[dict]:
-    print(f"[{portal}] fetching {url}")
-    try:
-        r = await client.get(url, timeout=30, headers=HTTP_HEADERS,
-                             follow_redirects=True)
-        r.raise_for_status()
-    except Exception as e:
-        print(f"[{portal}]   error: {e}")
-        return []
-
-    results = extract_from_widget(r.text, portal, url)
-    print(f"[{portal}]   found {len(results)} transport-consultancy tenders")
-    return results
-
-
-async def main() -> None:
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    all_rows: list[dict] = []
-
-    async with httpx.AsyncClient(follow_redirects=True) as client:
-        tasks = [scrape_portal(client, p, url) for p, url, _ in PORTALS]
-        results_lists = await asyncio.gather(*tasks, return_exceptions=True)
-
-    for r in results_lists:
-        if isinstance(r, list):
-            all_rows.extend(r)
-
-    if not all_rows:
-        print("\nNo matching tenders found. Expand PORTALS list or loosen keywords.")
-        return
-
-    df = pd.DataFrame(all_rows, columns=OUTPUT_COLUMNS)
-    df.drop_duplicates(subset=["Tender ID", "Tender Title"], inplace=True)
-    df.sort_values(by=["Source"], inplace=True)
-
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    out_file = OUTPUT_DIR / f"widget_tenders_{timestamp}.csv"
-    df.to_csv(out_file, index=False, encoding="utf-8-sig")
-
-    print("\n" + "=" * 65)
-    print(f"  Saved {len(df)} unique tenders → {out_file}")
-    print("=" * 65)
-    print("\nBreakdown:")
-    print(df.groupby("Source").size().sort_values(ascending=False).to_string())
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+if __name__=='__main__':
+    import sys
+    if '--email-only' in sys.argv: send_email()
+    else: main()
