@@ -1,64 +1,48 @@
-name: Scrape Transport Tenders
-
+name: Daily transport tender tracker
 on:
-  schedule:
-    - cron: "0 */6 * * *"
   workflow_dispatch:
-
+  schedule:
+    - cron: '30 2 * * *' # 08:00 IST
+permissions:
+  contents: write
+concurrency:
+  group: tender-tracker
+  cancel-in-progress: false
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 45
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
         with:
-          python-version: "3.11"
-
-      - name: Install dependencies
-        run: pip install httpx beautifulsoup4 pandas lxml
-
-      - name: Create output directory
-        run: mkdir -p output
-
-      - name: Patch OUTPUT_DIR for Linux
-        run: |
-          python -c "
-          import re
-          from pathlib import Path
-          for name in ['latest_tenders_widget_scraper.py', 'widget_scraper_debug.py']:
-              p = Path(name)
-              if p.exists():
-                  text = p.read_text()
-                  text = re.sub(r'OUTPUT_DIR\s*=\s*Path\(r?\"G:[^\"]+\"\)', 'OUTPUT_DIR = Path(\"./output\")', text)
-                  p.write_text(text)
-                  print(f'Patched {name}')
-          "
-
-      - name: Run widget scraper
-        run: python widget_scraper_debug.py
-        continue-on-error: true
-
-      - name: List output folder
-        run: ls -la output/ || echo "output folder is empty"
-
-      - name: Commit any new files
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add output/ || true
-          git diff --cached --quiet && echo "nothing to commit" || git commit -m "Scrape run $(date -u +%Y-%m-%d_%H-%M)"
-          git push || true
-
-      - name: Upload CSV as artifact
-        if: always()
-        uses: actions/upload-artifact@v4
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-python@v5
         with:
-          name: tender-output-${{ github.run_id }}
-          path: output/*
-          if-no-files-found: ignore
-          retention-days: 30
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python scraper.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tender-report-${{ github.run_id }}
+          path: output/tender_report.xlsx
+          if-no-files-found: error
+      - name: Save latest report and history
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -f output/tender_report.xlsx output/history.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'Update tender report and history'
+            git push origin HEAD:${{ github.event.repository.default_branch }}
+          fi
+      - name: Email report (optional)
+        if: ${{ success() }}
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          REPORT_TO: ${{ secrets.REPORT_TO }}
+        run: |
+          if [ -f output/tender_report.xlsx ] && [ -n "$SMTP_USER" ]; then
+            python scraper.py --email-only
+          fi
